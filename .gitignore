@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime / temporary files
+.assistant.pid
+*.log
+
+# C# build intermediates & rotated old binaries
+sts_assistant/mem_reader/bin/
+sts_assistant/mem_reader/obj/
+bin/*.old*
+bin/*.pdb
