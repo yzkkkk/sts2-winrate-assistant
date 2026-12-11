@@ -14,6 +14,14 @@
 
 ## 快速启动（Windows）
 
+### 方式一：下载免 Python 绿色版（推荐）
+
+1. 前往 [Releases 页面](https://github.com/yzkkkk/sts2-winrate-assistant/releases/latest) 下载最新的 `STS2WinRateAssistant-*-win64.zip` 压缩包并解压到任意目录（内置运行环境，**无需安装 Python**）。
+2. 启动《杀戮尖塔2》。
+3. 双击解压目录中的 **`STS2WinRateAssistant.exe`** 即可启动悬浮窗。
+
+### 方式二：从源码启动
+
 1. 确保已安装 Python 3.10+（无需额外 `pip install` 任何第三方依赖）。
 2. 启动《杀戮尖塔2》，然后双击根目录的 **`启动助手.bat`**，或执行：
 
