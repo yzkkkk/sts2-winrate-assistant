@@ -3,10 +3,21 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-_RATINGS_PATH = Path(__file__).resolve().parent / "card_ratings_v0114.json"
+
+def _resolve_ratings_path() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        candidate = meipass / "sts_assistant" / "data" / "card_ratings_v0114.json"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).resolve().parent / "card_ratings_v0114.json"
+
+
+_RATINGS_PATH = _resolve_ratings_path()
 _V0114_RATINGS: dict[str, int] = {}
 _V0114_CURSES: frozenset[str] = frozenset()
 if _RATINGS_PATH.exists():

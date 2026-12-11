@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import sys
 import time
 from pathlib import Path
 
 from sts_assistant.ui.overlay import OverlayApp
 
-PID_FILE = Path(__file__).resolve().parent / ".assistant.pid"
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+PID_FILE = APP_DIR / ".assistant.pid"
 PROCESS_TERMINATE = 0x0001
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -44,7 +46,8 @@ def _terminate_previous_instance() -> None:
         size = ctypes.c_uint32(512)
         if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             exe_name = Path(buf.value).name.lower()
-            if exe_name in ("python.exe", "pythonw.exe"):
+            allowed_names = {"python.exe", "pythonw.exe", Path(sys.executable).name.lower()}
+            if exe_name in allowed_names:
                 kernel32.TerminateProcess(handle, 0)
                 time.sleep(0.1)
     finally:

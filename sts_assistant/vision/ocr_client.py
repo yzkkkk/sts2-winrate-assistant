@@ -3,12 +3,23 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-WORKER_SCRIPT = Path(__file__).resolve().parent / "win_ocr_worker.ps1"
+
+def _resolve_worker_script() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        candidate = meipass / "sts_assistant" / "vision" / "win_ocr_worker.ps1"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).resolve().parent / "win_ocr_worker.ps1"
+
+
+WORKER_SCRIPT = _resolve_worker_script()
 
 
 @dataclass(frozen=True)

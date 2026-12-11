@@ -15,3 +15,9 @@ sts_assistant/mem_reader/bin/
 sts_assistant/mem_reader/obj/
 bin/*.old*
 bin/*.pdb
+
+# PyInstaller & release outputs
+build/
+dist/
+release/
+*.spec

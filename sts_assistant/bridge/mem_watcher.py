@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -12,7 +13,22 @@ from sts_assistant.bridge.comm_parser import parse_comm_payload
 from sts_assistant.bridge.save_watcher import SaveFileWatcher
 from sts_assistant.models import GameState, ScreenType
 
-MEM_READER_EXE = Path(__file__).resolve().parents[2] / "bin" / "Sts2MemReader.exe"
+
+def _resolve_mem_reader_exe() -> Path:
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        meipass = Path(getattr(sys, "_MEIPASS", exe_dir))
+        for candidate in (
+            exe_dir / "bin" / "Sts2MemReader.exe",
+            meipass / "bin" / "Sts2MemReader.exe",
+        ):
+            if candidate.exists():
+                return candidate
+        return exe_dir / "bin" / "Sts2MemReader.exe"
+    return Path(__file__).resolve().parents[2] / "bin" / "Sts2MemReader.exe"
+
+
+MEM_READER_EXE = _resolve_mem_reader_exe()
 
 
 class MemoryWatcher:
