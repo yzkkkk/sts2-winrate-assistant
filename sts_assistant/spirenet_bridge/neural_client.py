@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from sts_assistant.models import AnalysisResult, GameState, RecommendationOption, ScreenType
+from sts_assistant.engine.combat import find_guaranteed_board_lethal
 from sts_assistant.spirenet_bridge.frame_builder import (
     CALC6_RESET_FLAGS,
     ActionLabel,
@@ -281,6 +282,34 @@ class SpireNetAdvisorClient:
                     metric_bottom=("最佳" if idx == 1 else f"Δ{d_logit:+.1f}"),
                 )
             )
+
+        # Deterministic exact board-lethal guard:
+        # In PPO training, playing extra harmless block/draw cards before lethal has identical reward,
+        # so promote an exact 0-potion, 0-HP-loss kill sequence to #1 for immediate, clean human execution.
+        if state.screen_type == ScreenType.COMBAT and ux_event != "poison_lethal":
+            lethal = find_guaranteed_board_lethal(state)
+            if lethal is not None:
+                seq_title, n_cards, total_ehp = lethal
+                lethal_opt = RecommendationOption(
+                    rank=1,
+                    title=seq_title,
+                    subtitle=f"精确斩杀全部敌人（目标总血甲 {total_ehp}，{n_cards}张牌 0 掉血 0 耗药）",
+                    winrate_pct=pwin_pct,
+                    delta_pct=100.0,
+                    reason="精确斩杀校验通过：无需多余格挡/过牌，按顺序直接秒杀",
+                    tag="斩杀",
+                    metric_top="必杀",
+                    metric_bottom="0掉血",
+                )
+                shifted: list[RecommendationOption] = [lethal_opt]
+                for opt in options[:3]:
+                    opt.rank = len(shifted) + 1
+                    if opt.tag == "AI首选":
+                        opt.tag = "AI参考"
+                    if opt.metric_bottom == "最佳":
+                        opt.metric_bottom = "AI单步"
+                    shifted.append(opt)
+                options = shifted
 
         # Build concise screen summary
         base_title = _SCREEN_TITLES.get(state.screen_type, "AI 决策")

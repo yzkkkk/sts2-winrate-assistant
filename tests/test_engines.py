@@ -1807,6 +1807,77 @@ class TestSTS2BridgeAndPoller(unittest.TestCase):
         self.assertEqual(hdr[12], len(metas))
         self.assertGreaterEqual(len(metas), 3)  # Bash+, Defend, End Turn
 
+    def test_shrink_power_bully_exact_three_card_lethal_and_foe_kill_flag(self) -> None:
+        """Reproduce Shrinker Beetle screenshot: Shrink (-30%) + Vulnerable (1.5x) -> Strike(6)+Strike(6)+Bully(6)=18 exact 3-card lethal."""
+        from sts_assistant.engine.combat import find_guaranteed_board_lethal
+        from sts_assistant.data.zh_cn import get_monster_zh
+        from sts_assistant.spirenet_bridge.frame_builder import (
+            SpireNetFrameBuilder,
+            SpireNetVocab,
+            find_spirenet_runtime_dir,
+        )
+
+        self.assertEqual(get_monster_zh("MONSTER.SHRINKER_BEETLE"), "缩身甲虫")
+
+        raw = {
+            "in_game": True,
+            "source": "ClrMD",
+            "game_state": {
+                "class": "CHARACTER.IRONCLAD",
+                "ascension_level": 6,
+                "act": 1,
+                "floor": 7,
+                "current_hp": 56,
+                "max_hp": 80,
+                "gold": 44,
+                "screen_type": "COMBAT",
+                "relics": [{"id": "RELIC.BURNING_BLOOD", "name": "燃烧之血", "counter": 1}],
+                "deck": [{"id": "CARD.STRIKE_IRONCLAD", "cost": 1}] * 5,
+                "combat_state": {
+                    "turn": 2,
+                    "player": {
+                        "energy": 3, "max_energy": 3, "block": 0,
+                        "powers": {"POWER.SHRINK_POWER": -1},
+                    },
+                    "hand": [
+                        {"id": "CARD.SHRUG_IT_OFF", "name": "耸肩无视", "type": "SKILL", "cost": 1, "target_type": 1, "vars": {"Block": 8, "Cards": 1}},
+                        {"id": "CARD.STRIKE_IRONCLAD", "name": "打击", "type": "ATTACK", "cost": 1, "target_type": 2, "has_target": True, "vars": {"Damage": 6}},
+                        {"id": "CARD.STRIKE_IRONCLAD", "name": "打击", "type": "ATTACK", "cost": 1, "target_type": 2, "has_target": True, "vars": {"Damage": 6}},
+                        {"id": "CARD.DEFEND_IRONCLAD", "name": "防御", "type": "SKILL", "cost": 1, "target_type": 1, "vars": {"Block": 5}},
+                        {"id": "CARD.BULLY", "name": "欺凌", "type": "ATTACK", "cost": 0, "target_type": 2, "has_target": True, "vars": {"CalculationBase": 4, "ExtraDamage": 2, "CalculatedDamage": 4}},
+                    ],
+                    "monsters": [
+                        {
+                            "id": "MONSTER.SHRINKER_BEETLE", "name": "", "current_hp": 18, "max_hp": 39, "block": 0,
+                            "intent": "ATTACK", "intents": [{"type": "SingleAttack", "damage": 7, "hits": 1}],
+                            "move_base_damage": 7, "move_hits": 1, "powers": {"POWER.VULNERABLE_POWER": 1},
+                        }
+                    ],
+                },
+            },
+        }
+        gs = parse_comm_payload(raw)
+        assert gs is not None
+        lethal = find_guaranteed_board_lethal(gs)
+        self.assertIsNotNone(lethal)
+        assert lethal is not None
+        seq, n_cards, total_ehp = lethal
+        self.assertEqual(n_cards, 3)
+        self.assertEqual(total_ehp, 18)
+        self.assertIn("欺凌", seq)
+        self.assertEqual(seq.count("打击"), 2)
+
+        rt = find_spirenet_runtime_dir()
+        if rt is not None:
+            builder = SpireNetFrameBuilder(SpireNetVocab(rt / "spire-advisor" / "vocab"))
+            built = builder.build(gs)
+            self.assertIsNotNone(built)
+            assert built is not None
+            _fb, metas, _k = built
+            # Verify localized monster name in action subtitles
+            self.assertTrue(any("缩身甲虫" in m.subtitle for m in metas))
+            self.assertFalse(any("MONSTER.SHRINKER_BEETLE" in m.subtitle for m in metas))
+
 
 if __name__ == "__main__":
     unittest.main()

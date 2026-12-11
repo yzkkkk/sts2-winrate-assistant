@@ -168,6 +168,43 @@ def _fnv1a32_i32(data: bytes) -> int:
     return h - 0x100000000 if h >= 0x80000000 else h
 
 
+def _norm_power_key(raw: str) -> str:
+    """Normalize any power ID (e.g. 'POWER.VULNERABLE_POWER', 'Vulnerable', 'SHRINK_POWER') -> 'VULNERABLE' / 'SHRINK'."""
+    s = _to_upper_snake(raw, "POWER.")
+    if s.endswith("_POWER"):
+        s = s[:-6]
+    if s == "WEAKENED":
+        s = "WEAK"
+    return s
+
+
+def _knapsack_max(items: list[tuple[int, int, int]], energy: int, stars: int) -> int:
+    """Exact 0/1 knapsack over (energy_cost, star_cost, value) with free items (cost=0) always included."""
+    free_val = 0
+    paid: list[tuple[int, int, int]] = []
+    for ec, sc, val in items:
+        if val <= 0:
+            continue
+        if ec <= 0 and sc <= 0:
+            free_val += val
+        elif ec <= energy and sc <= stars:
+            paid.append((max(0, ec), max(0, sc), val))
+    if not paid:
+        return free_val
+    max_e = min(max(0, energy), 20)
+    max_s = min(max(0, stars), 12)
+    dp = [[0] * (max_s + 1) for _ in range(max_e + 1)]
+    for ec, sc, val in paid:
+        for e in range(max_e, ec - 1, -1):
+            row_cur = dp[e]
+            row_prev = dp[e - ec]
+            for s in range(max_s, sc - 1, -1):
+                cand = row_prev[s - sc] + val
+                if cand > row_cur[s]:
+                    row_cur[s] = cand
+    return free_val + dp[max_e][max_s]
+
+
 def _pack_table_i32(rows: list[list[int]], n_cols: int) -> bytes:
     if not rows:
         return b""
@@ -523,9 +560,12 @@ class SpireNetFrameBuilder:
 
         # --- Tables 3, 4, 5: CREATURES, POWERS, INTENTS (combat only) ---
         enemy_rows: list[tuple[int, dict[str, Any], int]] = []  # (creature_row, raw_mon, total_inc_dmg)
+        enemy_powers_norm: dict[int, dict[str, int]] = {}  # creature_row -> normalized power map
         p_powers_map: dict[str, int] = {}
         player_vuln = 0
         player_weak = 0
+        player_shrink = 0
+        player_vigor = 0
         player_str = 0
         player_dex = 0
         player_frail = 0
@@ -538,15 +578,19 @@ class SpireNetFrameBuilder:
             raw_p_powers = cs_player.get("powers") or {}
             if isinstance(raw_p_powers, dict):
                 for pk, pv in raw_p_powers.items():
-                    p_powers_map[_to_upper_snake(pk, "POWER.")] = int(pv)
+                    nk = _norm_power_key(pk)
+                    if nk:
+                        p_powers_map[nk] = int(pv)
             for pk, pv in state.combat.player_powers.items():
-                k = _to_upper_snake(pk, "POWER.")
-                if k not in p_powers_map:
-                    p_powers_map[k] = int(pv)
+                nk = _norm_power_key(pk)
+                if nk and nk not in p_powers_map:
+                    p_powers_map[nk] = int(pv)
             player_str = p_powers_map.get("STRENGTH", 0)
             player_dex = p_powers_map.get("DEXTERITY", 0)
             player_vuln = p_powers_map.get("VULNERABLE", 0)
-            player_weak = p_powers_map.get("WEAK", p_powers_map.get("WEAKENED", 0))
+            player_weak = p_powers_map.get("WEAK", 0)
+            player_shrink = p_powers_map.get("SHRINK", 0)
+            player_vigor = p_powers_map.get("VIGOR", 0)
             player_frail = p_powers_map.get("FRAIL", 0)
             player_plating = p_powers_map.get("PLATING", 0) + p_powers_map.get("METALLICIZE", 0)
             player_intangible = p_powers_map.get("INTANGIBLE", 0)
@@ -609,7 +653,8 @@ class SpireNetFrameBuilder:
                 alive = 1 if (hp > 0 and not rm.get("is_gone", False)) else 0
                 mid_raw = _to_upper_snake(str(rm.get("id", "")), "MONSTER.")
                 mp_raw = rm.get("powers") or {}
-                mp_norm = {_to_upper_snake(k, "POWER."): int(v) for k, v in mp_raw.items()} if isinstance(mp_raw, dict) else {}
+                mp_norm = {_norm_power_key(k): int(v) for k, v in mp_raw.items() if _norm_power_key(k)} if isinstance(mp_raw, dict) else {}
+                enemy_powers_norm[c_row_idx] = mp_norm
                 ecr = [0] * 16
                 ecr[0] = 3  # CreatureKind.ENEMY
                 ecr[1] = -1
@@ -630,6 +675,12 @@ class SpireNetFrameBuilder:
                 enemy_rows.append((c_row_idx, rm, 0))
 
             # Encode Powers for player (row 0) and enemies
+            _DEBUFF_POWERS = frozenset({
+                "VULNERABLE", "WEAK", "FRAIL", "POISON", "DOOM", "CONSTRICT",
+                "DISINTEGRATION", "HEX", "ENTANGLED", "NO_DRAW", "NO_BLOCK",
+                "SHRINK", "TENDER", "SLOTH", "RINGING", "SMOGGY", "CHOKED",
+            })
+
             def encode_creature_powers(owner_row: int, pmap: dict[str, int]) -> None:
                 if not pmap:
                     return
@@ -643,8 +694,9 @@ class SpireNetFrameBuilder:
                     prow[0] = owner_row
                     prow[1] = pid
                     prow[2] = int(amt)
-                    prow[3] = self.v.vid("enum:PowerStackType", "Counter")
-                    is_debuff = pk in ("VULNERABLE", "WEAK", "WEAKENED", "FRAIL", "POISON", "DOOM", "CONSTRICT", "DISINTEGRATION", "HEX", "ENTANGLED", "NO_DRAW", "NO_BLOCK")
+                    stack_name = "Single" if amt < 0 else "Counter"
+                    prow[3] = self.v.vid("enum:PowerStackType", stack_name)
+                    is_debuff = pk in _DEBUFF_POWERS
                     prow[4] = self.v.vid("enum:PowerType", "Debuff" if is_debuff else "Buff")
                     prow[5] = -1
                     prow[6] = 1  # visible to seat 0
@@ -663,12 +715,12 @@ class SpireNetFrameBuilder:
             # Encode enemy powers & intents
             updated_enemy_rows: list[tuple[int, dict[str, Any], int]] = []
             for c_row_idx, rm, _ in enemy_rows:
-                mp_raw = rm.get("powers") or {}
-                mp_norm = {_to_upper_snake(k, "POWER."): int(v) for k, v in mp_raw.items()} if isinstance(mp_raw, dict) else {}
+                mp_norm = enemy_powers_norm.get(c_row_idx, {})
                 encode_creature_powers(c_row_idx, mp_norm)
 
                 e_str = mp_norm.get("STRENGTH", 0)
-                e_weak = mp_norm.get("WEAK", mp_norm.get("WEAKENED", 0))
+                e_weak = mp_norm.get("WEAK", 0)
+                e_shrink = mp_norm.get("SHRINK", 0)
                 total_inc_from_enemy = 0
 
                 if tables[3][c_row_idx][8] == 1:
@@ -731,6 +783,8 @@ class SpireNetFrameBuilder:
                             adj = max(0, bd + e_str)
                             if e_weak > 0:
                                 adj = int(adj * (0.60 if has_krane else 0.75))
+                            if e_shrink != 0:
+                                adj = int(adj * 0.70)
                             if player_vuln > 0:
                                 adj = int(adj * 1.50)
                             if player_intangible > 0 and adj > 1:
@@ -815,6 +869,44 @@ class SpireNetFrameBuilder:
             crow[24] = sel_count
             tables[1].append(crow)
 
+            # Exact single-hit damage calculation for a card in hand against an optional enemy creature row
+            def calc_card_hit_dmg(cdict: dict[str, Any], var_key: str, e_cr: int | None, *, include_vigor: bool = True) -> int:
+                dv_loc = cdict.get("vars") or {}
+                if not isinstance(dv_loc, dict) or var_key not in dv_loc:
+                    return 0
+                raw_cid_u = _to_upper_snake(str(cdict.get("id", "")), "CARD.")
+                base_d = int(round(dv_loc[var_key]))
+                ep = enemy_powers_norm.get(e_cr, {}) if e_cr is not None else {}
+                e_vuln = ep.get("VULNERABLE", 0)
+                # Handle STS2 dynamically calculated damage cards
+                if var_key == "CalculatedDamage":
+                    if raw_cid_u == "BULLY":
+                        cb = int(round(dv_loc.get("CalculationBase", base_d)))
+                        ex = int(round(dv_loc.get("ExtraDamage", 2)))
+                        base_d = cb + ex * max(0, e_vuln)
+                    elif raw_cid_u == "BODY_SLAM":
+                        base_d = max(0, int(state.combat.player_block if state.combat else 0))
+                    elif raw_cid_u == "PERFECTED_STRIKE":
+                        cb = int(round(dv_loc.get("CalculationBase", 6)))
+                        ex = int(round(dv_loc.get("ExtraDamage", 2)))
+                        strikes = sum(1 for dc in state.deck if "STRIKE" in _to_upper_snake(dc.id, "CARD."))
+                        base_d = cb + ex * strikes
+                str_mult = int(round(dv_loc.get("ExtraDamage", 1))) if raw_cid_u == "HEAVY_BLADE" else 1
+                d = max(0, base_d + player_str * str_mult + (player_vigor if include_vigor else 0))
+                if player_weak > 0:
+                    d = int(d * 0.75)
+                if player_shrink != 0:
+                    d = int(d * 0.70)
+                if e_cr is not None:
+                    if e_vuln > 0:
+                        d = int(d * (1.75 if has_phrog else 1.50))
+                    if ep.get("INTANGIBLE", 0) > 0 and d > 1:
+                        d = 1
+                    htk = ep.get("HARD_TO_KILL", 0)
+                    if htk > 0 and d > htk:
+                        d = htk
+                return max(0, d)
+
             dv = cdict.get("vars") or {}
             if isinstance(dv, dict):
                 for vk, vv in dv.items():
@@ -823,30 +915,21 @@ class SpireNetFrameBuilder:
                     base_v = int(round(vv))
                     shown_v = base_v
                     if zone == ZONE_HAND and in_combat:
-                        if vk == "Damage":
-                            d = max(0, base_v + player_str)
-                            if player_weak > 0:
-                                d = int(d * 0.75)
-                            shown_v = d
-                        elif vk == "Block":
+                        if vk in ("Damage", "CalculatedDamage"):
+                            shown_v = calc_card_hit_dmg(cdict, vk, None)
+                        elif vk in ("Block", "CalculatedBlock"):
                             b = max(0, base_v + player_dex)
                             if player_frail > 0:
                                 b = int(b * 0.75)
                             shown_v = b
                     add_var(1, r_idx, -1, vk, shown_v, base_v, base_v, 0)
-                    # Add per-enemy target damage preview rows for targeted attacks in hand!
-                    if add_target_previews and vk == "Damage":
-                        for e_cr, rm, _ in enemy_rows:
+                    # Add per-enemy target damage preview rows for attacks in hand (both Damage and CalculatedDamage)!
+                    if add_target_previews and vk in ("Damage", "CalculatedDamage"):
+                        for e_cr, _rm, _ in enemy_rows:
                             if tables[3][e_cr][8] != 1:
                                 continue
-                            mp_raw = rm.get("powers") or {}
-                            e_vuln = int(mp_raw.get("POWER.VULNERABLE", mp_raw.get("Vulnerable", 0)) or 0)
-                            td = max(0, base_v + player_str)
-                            if player_weak > 0:
-                                td = int(td * 0.75)
-                            if e_vuln > 0:
-                                td = int(td * (1.75 if has_phrog else 1.50))
-                            add_var(1, r_idx, e_cr, "Damage", td, base_v, base_v, 0)
+                            td = calc_card_hit_dmg(cdict, vk, e_cr)
+                            add_var(1, r_idx, e_cr, vk, td, base_v, base_v, 0)
             return r_idx
 
         def add_multiset_pile(card_dicts: list[dict[str, Any]], zone: int) -> None:
@@ -1149,40 +1232,148 @@ class SpireNetFrameBuilder:
             # Populate Combat Calc Trailer Tables: TURN (17), FOE (18), PUB_FOE_PASSIVE (23), POT_CALC (27), FOE_CALC5 (29), FOE_CALC6 (30), TURN_CALC6 (31)
             total_inc = sum(inc for _, _, inc in enemy_rows)
             cur_blk = max(0, int(state.combat.player_block))
-            end_blk = player_plating
+            frost_end_blk = sum(int(o.get("passive", 0) or 0) for o in raw_orbs if "FROST" in str(o.get("id", "")).upper())
+            end_blk = player_plating + frost_end_blk
             hp_loss_now = max(0, total_inc - cur_blk - end_blk)
-            # Estimate reachable block from hand
-            hand_blk = sum(
-                max(0, int((hc.get("vars") or {}).get("Block", 0)) + player_dex)
-                for _, hc, pl, _ in hand_card_rows if pl and (hc.get("vars") or {}).get("Block")
-            )
-            hp_loss_min = max(0, total_inc - cur_blk - end_blk - hand_blk)
-            t_flags = (1 if hp_loss_now >= state.current_hp else 0) | (2 if hp_loss_min >= state.current_hp else 0)
-            # Table 17 (TURN: 11 cols) -> trailer idx 1
-            trailers[1].append([0, state.current_hp, cur_blk, total_inc, end_blk, 0, 0, hp_loss_now, hand_blk, hp_loss_min, t_flags])
+            cur_energy = max(0, int(state.combat.energy))
+            cur_stars = max(0, int(state.combat.stars))
 
-            # Estimate reachable damage from hand
-            hand_dmg = sum(
-                max(0, int((hc.get("vars") or {}).get("Damage", 0)) + player_str)
-                for _, hc, pl, _ in hand_card_rows if pl and (hc.get("vars") or {}).get("Damage")
-            )
+            def _card_total_dmg_vs_enemy(hc: dict[str, Any], e_cr: int, *, include_vigor: bool = False) -> tuple[int, int]:
+                """Return (total_dmg, total_hits) of one hand card against enemy e_cr."""
+                dv_loc = hc.get("vars") or {}
+                if not isinstance(dv_loc, dict):
+                    return 0, 0
+                vkey = "CalculatedDamage" if "CalculatedDamage" in dv_loc else ("Damage" if "Damage" in dv_loc else "")
+                if not vkey:
+                    return 0, 0
+                raw_cid_u = _to_upper_snake(str(hc.get("id", "")), "CARD.")
+                base_d = int(round(dv_loc[vkey]))
+                ep = enemy_powers_norm.get(e_cr, {})
+                e_vuln = ep.get("VULNERABLE", 0)
+                if vkey == "CalculatedDamage":
+                    if raw_cid_u == "BULLY":
+                        cb = int(round(dv_loc.get("CalculationBase", base_d)))
+                        ex = int(round(dv_loc.get("ExtraDamage", 2)))
+                        base_d = cb + ex * max(0, e_vuln)
+                    elif raw_cid_u == "BODY_SLAM":
+                        base_d = cur_blk
+                    elif raw_cid_u == "PERFECTED_STRIKE":
+                        cb = int(round(dv_loc.get("CalculationBase", 6)))
+                        ex = int(round(dv_loc.get("ExtraDamage", 2)))
+                        strikes = sum(1 for dc in state.deck if "STRIKE" in _to_upper_snake(dc.id, "CARD."))
+                        base_d = cb + ex * strikes
+                str_mult = int(round(dv_loc.get("ExtraDamage", 1))) if raw_cid_u == "HEAVY_BLADE" else 1
+                per_hit = max(0, base_d + player_str * str_mult + (player_vigor if include_vigor else 0))
+                if player_weak > 0:
+                    per_hit = int(per_hit * 0.75)
+                if player_shrink != 0:
+                    per_hit = int(per_hit * 0.70)
+                if e_vuln > 0:
+                    per_hit = int(per_hit * (1.75 if has_phrog else 1.50))
+                if ep.get("INTANGIBLE", 0) > 0 and per_hit > 1:
+                    per_hit = 1
+                htk = ep.get("HARD_TO_KILL", 0)
+                if htk > 0 and per_hit > htk:
+                    per_hit = htk
+                hits = 1
+                if raw_cid_u == "BARRAGE":
+                    hits = max(0, len(raw_orbs))
+                elif raw_cid_u == "FLECHETTES":
+                    hits = sum(1 for _, ohc, _, _ in hand_card_rows if str(ohc.get("type", "")).upper() == "SKILL")
+                elif raw_cid_u == "FINISHER":
+                    hits = int(cs_player.get("attacks_played_this_turn", 0) or 0)
+                elif "CalculatedHits" in dv_loc:
+                    hits = max(1, int(round(dv_loc["CalculatedHits"])))
+                elif "HitCount" in dv_loc:
+                    hits = max(1, int(round(dv_loc["HitCount"])))
+                if hc.get("costs_x"):
+                    hits = max(0, cur_energy)
+                replay = max(0, int(hc.get("replay_count", 0) or 0))
+                total_hits = hits * (1 + replay)
+                return max(0, per_hit * total_hits), total_hits
+
+            # Exact 0/1 knapsack for reachable block from hand within (energy, stars)
+            blk_items: list[tuple[int, int, int]] = []
+            for _, hc, pl, _ in hand_card_rows:
+                if not pl:
+                    continue
+                dv_loc = hc.get("vars") or {}
+                if not isinstance(dv_loc, dict):
+                    continue
+                bv = dv_loc.get("CalculatedBlock", dv_loc.get("Block", 0))
+                if isinstance(bv, (int, float)) and bv > 0:
+                    b = max(0, int(round(bv)) + player_dex)
+                    if player_frail > 0:
+                        b = int(b * 0.75)
+                    ec = cur_energy if hc.get("costs_x") else max(0, int(hc.get("cost", 1)))
+                    sc = max(0, int(hc.get("star_cost", 0) or 0))
+                    if hc.get("costs_x"):
+                        b *= cur_energy
+                    blk_items.append((ec, sc, b))
+            hand_blk = _knapsack_max(blk_items, cur_energy, cur_stars)
+            hp_loss_min = max(0, total_inc - cur_blk - end_blk - hand_blk)
+
+            # Per-enemy exact 0/1 knapsack for reachable damage & killability
+            can_kill_all_attackers = True
+            has_attackers = False
+            attacking_foes_count = 0
             for e_cr, rm, inc in enemy_rows:
                 if tables[3][e_cr][8] != 1:
                     continue
+                ep = enemy_powers_norm.get(e_cr, {})
                 to_kill = tables[3][e_cr][4] + tables[3][e_cr][7]
-                f_flags = 1 if hand_dmg >= to_kill else 0
+                dmg_items: list[tuple[int, int, int]] = []
+                max_hits_e = 0
+                for _, hc, pl, _ in hand_card_rows:
+                    if not pl:
+                        continue
+                    td, th = _card_total_dmg_vs_enemy(hc, e_cr, include_vigor=False)
+                    if td > 0:
+                        ec = cur_energy if hc.get("costs_x") else max(0, int(hc.get("cost", 1)))
+                        sc = max(0, int(hc.get("star_cost", 0) or 0))
+                        dmg_items.append((ec, sc, td))
+                        max_hits_e += th
+                dmg_reach = _knapsack_max(dmg_items, cur_energy, cur_stars)
+                if player_vigor > 0 and dmg_reach > 0:
+                    # Vigor boosts first attack
+                    v_add = player_vigor
+                    if player_weak > 0:
+                        v_add = int(v_add * 0.75)
+                    if player_shrink != 0:
+                        v_add = int(v_add * 0.70)
+                    if ep.get("VULNERABLE", 0) > 0:
+                        v_add = int(v_add * (1.75 if has_phrog else 1.50))
+                    dmg_reach += max(0, v_add)
+                can_kill_e = dmg_reach >= to_kill
+                if inc > 0:
+                    has_attackers = True
+                    attacking_foes_count += 1
+                    if not can_kill_e:
+                        can_kill_all_attackers = False
+                f_flags = 1 if can_kill_e else 0
+                # Table 16 (FORECAST: 17 cols) -> trailer idx 0 (AHEAD=1 and AHEAD=2, ForecastClass.UNKNOWN=3)
+                trailers[0].append([e_cr, 0, 0, 0, 0, -1, -1, -1, -1, 2, 1, 0, 0, 3, 0, -1, -1])
+                trailers[0].append([e_cr, 0, 0, 0, 0, -1, -1, -1, -1, 2, 2, 0, 0, 3, 0, -1, -1])
                 # Table 18 (FOE: 5 cols) -> trailer idx 2
-                trailers[2].append([e_cr, to_kill, hand_dmg, inc, f_flags])
+                trailers[2].append([e_cr, to_kill, dmg_reach, inc, f_flags])
                 # Table 23 (PUB_FOE_PASSIVE: 5 cols) -> trailer idx 7
                 poison_amt = tables[3][e_cr][15]
-                pf_flags = (8 if poison_amt >= tables[3][e_cr][4] and poison_amt > 0 else 0)
+                pf_flags = (8 if poison_amt >= tables[3][e_cr][4] and poison_amt > 0 else 0) | (32 if can_kill_e else 0)
                 trailers[7].append([e_cr, 0, poison_amt, 0, pf_flags])
                 # Table 29 (FOE_CALC5: 11 cols) -> trailer idx 13
-                trailers[13].append([e_cr, 0, 0, hand_dmg, poison_amt, 0, 0, 0, 0, 0, 0])
+                hp_dmg_reach = max(0, dmg_reach - tables[3][e_cr][7])
+                trailers[13].append([e_cr, ep.get("SLIPPERY", 0), max_hits_e, hp_dmg_reach, poison_amt, ep.get("EXPLOSIVE", 0), 0, 0, 0, 0, 0])
                 # Table 30 (FOE_CALC6: 14 cols) -> trailer idx 14
-                mp_raw = rm.get("powers") or {}
-                art = int(mp_raw.get("POWER.ARTIFACT", mp_raw.get("Artifact", 0)) or 0)
+                art = ep.get("ARTIFACT", 0)
                 trailers[14].append([e_cr, 0, 0, 0, 0, 0, 0, 0, art, 0, 0, 0, 0, 0])
+
+            # If the single attacking enemy can be killed outright this turn, min HP loss is 0!
+            if has_attackers and attacking_foes_count == 1 and can_kill_all_attackers:
+                hp_loss_min = 0
+
+            t_flags = (1 if hp_loss_now >= state.current_hp else 0) | (2 if hp_loss_min >= state.current_hp else 0)
+            # Table 17 (TURN: 11 cols) -> trailer idx 1
+            trailers[1].append([0, state.current_hp, cur_blk, total_inc, end_blk, 0, 0, hp_loss_now, hand_blk, hp_loss_min, t_flags])
 
             # Table 31 (TURN_CALC6: 20 cols) -> trailer idx 15
             front_kind = 0

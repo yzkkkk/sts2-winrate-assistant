@@ -673,4 +673,12 @@ def get_potion_zh_and_score(potion_id: str, fallback_name: str = "") -> tuple[st
 
 
 def get_monster_zh(monster_id: str, fallback_name: str = "") -> str:
-    return MONSTER_ZH.get(monster_id, fallback_name or monster_id)
+    if monster_id in MONSTER_ZH:
+        return MONSTER_ZH[monster_id]
+    cleaned = monster_id
+    if cleaned.upper().startswith("MONSTER."):
+        cleaned = cleaned[8:]
+    titled = " ".join(w.capitalize() for w in cleaned.replace("_", " ").split())
+    if titled in MONSTER_ZH:
+        return MONSTER_ZH[titled]
+    return fallback_name or titled or monster_id

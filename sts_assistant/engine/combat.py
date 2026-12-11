@@ -68,6 +68,7 @@ class _SimState:
     hand: list[int]
     potions: list[int]
     monsters: list[_SimMonster]
+    shrink: int = 0
     actions: list[str] = field(default_factory=list)
     extra_draw: int = 0
     poison_applied: int = 0
@@ -96,7 +97,15 @@ def _card_display(c: Card) -> str:
     return f"{name}[{c.enchantment}]" if c.enchantment else name
 
 
-def _calc_damage(base_dmg: int, strength: int, player_weak: int, target_vuln: int, stance: str, has_phrog: bool) -> int:
+def _calc_damage(
+    base_dmg: int,
+    strength: int,
+    player_weak: int,
+    target_vuln: int,
+    stance: str,
+    has_phrog: bool,
+    player_shrink: int = 0,
+) -> int:
     dmg = float(base_dmg + strength)
     if stance == "Wrath":
         dmg *= 2.0
@@ -104,6 +113,8 @@ def _calc_damage(base_dmg: int, strength: int, player_weak: int, target_vuln: in
         dmg *= 3.0
     if player_weak > 0:
         dmg *= 0.75
+    if player_shrink != 0:
+        dmg *= 0.70
     if target_vuln > 0:
         dmg *= 1.75 if has_phrog else 1.5
     return max(0, int(dmg))
@@ -365,6 +376,7 @@ def _clone_state(s: _SimState) -> _SimState:
         dexterity=s.dexterity,
         frail=s.frail,
         weak=s.weak,
+        shrink=s.shrink,
         vulnerable=s.vulnerable,
         intangible=s.intangible,
         stance=s.stance,
@@ -482,7 +494,15 @@ def _step_card(state: _SimState, hand_pos: int, card: Card, target_idx: int | No
 
     dv = card.dynamic_vars or {}
     raw_blk = int(dv["Block"]) if "Block" in dv else (info.block + (3 if card.upgrades > 0 and info.block > 0 else 0))
-    raw_dmg = int(dv["Damage"]) if "Damage" in dv else (info.damage + (3 if card.upgrades > 0 and info.damage > 0 else 0) if info.damage > 0 else 0)
+    raw_dmg = (
+        int(dv["Damage"])
+        if "Damage" in dv
+        else (
+            int(dv["CalculatedDamage"])
+            if "CalculatedDamage" in dv
+            else (info.damage + (3 if card.upgrades > 0 and info.damage > 0 else 0) if info.damage > 0 else 0)
+        )
+    )
     hit_key = next((k for k in ("HitCount", "Repeat", "CalculatedHitCount", "Hits", "Times") if k in dv), None)
     raw_hits = max(1, int(dv[hit_key])) if hit_key else max(1, info.hits)
     str_key = next((k for k in ("StrengthPower", "Strength", "TempStrength") if k in dv), None)
@@ -541,9 +561,16 @@ def _step_card(state: _SimState, hand_pos: int, card: Card, target_idx: int | No
                 [m for m in ns.monsters if m.idx == target_idx and not m.is_gone]
             )
             for m in targets:
-                if base_dmg > 0:
+                eff_base_dmg = base_dmg
+                if info.id == "Bully" or card.id.upper().endswith("BULLY"):
+                    cb = int(dv.get("CalculationBase", base_dmg or 4))
+                    ex = int(dv.get("ExtraDamage", 2))
+                    eff_base_dmg = cb + ex * max(0, m.vulnerable) + ench_dmg
+                if eff_base_dmg > 0:
                     for _ in range(raw_hits):
-                        dmg = _calc_damage(base_dmg, ns.strength, ns.weak, m.vulnerable, ns.stance, has_phrog)
+                        dmg = _calc_damage(
+                            eff_base_dmg, ns.strength, ns.weak, m.vulnerable, ns.stance, has_phrog, ns.shrink
+                        )
                         if ench_dmg_mult != 1.0:
                             dmg = int(dmg * ench_dmg_mult)
                         if pen_nib_double:
@@ -795,6 +822,7 @@ def recommend_combat(state: GameState) -> AnalysisResult:
         dexterity=pp.get("Dexterity", 0),
         frail=pp.get("Frail", 0),
         weak=pp.get("Weakened", pp.get("Weak", 0)),
+        shrink=pp.get("Shrink", 0),
         vulnerable=pp.get("Vulnerable", 0),
         intangible=pp.get("Intangible", 0),
         stance=combat.stance,
@@ -1014,3 +1042,60 @@ def recommend_combat(state: GameState) -> AnalysisResult:
     res_txt = (" · " + " · ".join(extra_res)) if extra_res else ""
     summary = f"第{combat.turn}回合 能量{combat.energy}/{combat.max_energy} 总伤{total_inc}{res_txt}\n{enemy_txt}"
     return AnalysisResult(ScreenType.COMBAT, "出牌选择", base_pct, summary, options)
+
+
+_LETHAL_HAZARD_POWERS = frozenset({
+    "Explosive", "Reattach", "Adaptable", "Die For You", "DieForYou", "Illusion",
+    "Curl Up", "CurlUp", "Slippery", "Hardened Shell", "HardenedShell",
+    "Thorns", "Reflect", "Spore Cloud", "SporeCloud", "Invincible",
+    "Shift", "Split", "Steam Eruption", "SteamEruption", "Revive",
+    "Tender", "Flutter", "Sandpit",
+})
+
+
+def find_guaranteed_board_lethal(state: GameState) -> tuple[str, int, int] | None:
+    """Return (seq_title, energy_spent, total_enemy_ehp) if a 100% safe, 0-potion, 0-HP-loss lethal exists in hand."""
+    combat = state.combat
+    if combat is None or not combat.hand or not combat.monsters:
+        return None
+    alive = [m for m in combat.monsters if not m.is_gone and m.current_hp > 0]
+    if not alive:
+        return None
+    # Skip if any living enemy has complex/hazard passives where exact lethal depends on special hooks
+    for m in alive:
+        for pk, pv in m.powers.items():
+            if pv != 0 and pk in _LETHAL_HAZARD_POWERS:
+                return None
+    # Skip if any hand card has unknown/meta scaling reason (e.g. Feed/Hand of Greed/Ritual Dagger/Alchemize)
+    # where SpireNet may intentionally delay lethal for meta reward!
+    meta_ids = {"Feed", "Hand of Greed", "Ritual Dagger", "Alchemize", "Lesson Learned", "Wish"}
+    if any(get_card_info(c.id, c.name, c.card_type, c.cost).id in meta_ids for c in combat.hand):
+        return None
+
+    # Run our exact combat solver with potions temporarily stripped so ONLY zero-potion board kills qualify
+    no_pot_state = GameState(
+        character=state.character,
+        ascension_level=state.ascension_level,
+        act=state.act,
+        floor=state.floor,
+        current_hp=state.current_hp,
+        max_hp=state.max_hp,
+        gold=state.gold,
+        screen_type=state.screen_type,
+        deck=state.deck,
+        relics=state.relics,
+        potions=[],
+        combat=combat,
+    )
+    res = recommend_combat(no_pot_state)
+    # Pick the shortest zero-draw, zero-HP-loss lethal line from res.options
+    best: tuple[int, str] | None = None
+    for opt in res.options:
+        if opt.tag == "斩杀" and "本回合直接击杀全部敌人" in opt.subtitle and "过牌+" not in opt.reason and "[药]" not in opt.title:
+            n_cards = opt.title.count("→") + 1
+            if best is None or n_cards < best[0]:
+                best = (n_cards, opt.title)
+    if best is None:
+        return None
+    total_ehp = sum(m.current_hp + m.block for m in alive)
+    return (best[1], best[0], total_ehp)
