@@ -197,6 +197,8 @@ class RecommendationOption:
     reason: str
     tag: str = ""
     highlight_coords: list[tuple[int, int]] = field(default_factory=list)
+    metric_top: str = ""
+    metric_bottom: str = ""
 
 
 @dataclass
@@ -206,3 +208,4 @@ class AnalysisResult:
     baseline_winrate_pct: float
     summary: str
     options: list[RecommendationOption] = field(default_factory=list)
+    engine_tag: str = ""

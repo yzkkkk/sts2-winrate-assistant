@@ -457,6 +457,11 @@ internal static class Program
         var kwSet = card.ReadObj("_keywords").ReadIntHashSet();
         foreach (int k in card.ReadObj("_keywordsAddedFromOutside").ReadIntHashSet()) kwSet.Add(k);
         foreach (int k in card.ReadObj("_keywordsRemovedFromOutside").ReadIntHashSet()) kwSet.Remove(k);
+        int kwBits = 0;
+        foreach (int k in kwSet)
+        {
+            if (k >= 1 && k <= 7) kwBits |= (1 << (k - 1));
+        }
 
         var vars = card.ReadDynamicVars();
         return new Dictionary<string, object?>
@@ -472,9 +477,11 @@ internal static class Program
             ["enchantment_id"] = enchId,
             ["enchantment_amount"] = enchAmount,
             ["affliction_id"] = affId,
+            ["target_type"] = targetType,
             ["aoe"] = isAoe,
             ["has_target"] = hasTarget,
             ["replay_count"] = replayCount,
+            ["keyword_bits"] = kwBits,
             ["exhausts"] = card.ReadBool("_exhaustOnNextPlay") || kwSet.Contains(1),
             ["ethereal"] = kwSet.Contains(2),
             ["is_playable"] = !kwSet.Contains(4),
@@ -696,24 +703,71 @@ internal static class Program
             {
                 ["id"] = rid,
                 ["name"] = loc.LookupTitle("relics", rid),
-                ["counter"] = cnt
+                ["counter"] = cnt,
+                ["status"] = r.ReadInt("_status", 0),
+                ["is_used"] = r.ReadBool("_isUsed", false),
+                ["is_wax"] = r.ReadBool("_isWax", false),
+                ["is_melted"] = r.ReadBool("_isMelted", false),
+                ["vars"] = r.ReadDynamicVars()
             };
         }).ToList();
 
-        var potionSlotList = player.ReadObj("_potionSlots").EnumerateList().ToList();
-        int maxPotionSlots = Math.Max(2, player.ReadObj("_potionSlots").ReadInt("_size", potionSlotList.Count));
-        var potions = potionSlotList.Select(pt =>
+        var potionSlotsRaw = player.ReadObj("_potionSlots");
+        int maxPotionSlots = Math.Max(2, potionSlotsRaw.ReadInt("_size", 0));
+        var potions = new List<Dictionary<string, object?>>();
         {
-            string pid = pt.ReadModelEntry();
-            if (string.IsNullOrEmpty(pid)) return null;
-            return new Dictionary<string, object?>
+            var pItems = potionSlotsRaw.ReadObj("_items");
+            int pSize = potionSlotsRaw.ReadInt("_size", 0);
+            if (pItems.IsValid && !pItems.IsNull && pItems.IsArray && pSize > 0)
             {
-                ["id"] = pid,
-                ["name"] = loc.LookupTitle("potions", pid),
-                ["can_use"] = !pid.Contains("FAIRY", StringComparison.OrdinalIgnoreCase),
-                ["vars"] = pt.ReadDynamicVars()
-            };
-        }).Where(d => d is not null).ToList();
+                var pArr = pItems.AsArray();
+                int pLim = Math.Min(pSize, pArr.Length);
+                maxPotionSlots = Math.Max(2, pLim);
+                for (int slotIdx = 0; slotIdx < pLim; slotIdx++)
+                {
+                    var pt = pArr.GetObjectValue(slotIdx);
+                    if (!pt.IsValid || pt.IsNull) continue;
+                    string pid = pt.ReadModelEntry();
+                    if (string.IsNullOrEmpty(pid)) continue;
+                    potions.Add(new Dictionary<string, object?>
+                    {
+                        ["id"] = pid,
+                        ["name"] = loc.LookupTitle("potions", pid),
+                        ["slot"] = slotIdx,
+                        ["can_use"] = !pid.Contains("FAIRY", StringComparison.OrdinalIgnoreCase),
+                        ["vars"] = pt.ReadDynamicVars()
+                    });
+                }
+            }
+        }
+
+        // Act / Boss / Ancient / Run history metadata (essential for SpireNet global vector!)
+        string actId = "";
+        string bossEncounter = "";
+        string secondBossEncounter = "";
+        string ancientEvent = "";
+        int normalVisited = 0, eliteVisited = 0, bossVisited = 0;
+        int gameModeInt = runState.ReadInt("<GameMode>k__BackingField", 0);
+        try
+        {
+            var actsList = runState.ReadObj("<Acts>k__BackingField").EnumerateList().ToList();
+            if (actIdx >= 0 && actIdx < actsList.Count)
+            {
+                var actObj = actsList[actIdx];
+                actId = actObj.ReadModelEntry();
+                var roomsObj = actObj.ReadObj("_rooms");
+                if (roomsObj.IsValid && !roomsObj.IsNull)
+                {
+                    bossEncounter = roomsObj.ReadObj("_boss").ReadModelEntry();
+                    secondBossEncounter = roomsObj.ReadObj("<SecondBoss>k__BackingField").ReadModelEntry();
+                    ancientEvent = roomsObj.ReadObj("_ancient").ReadModelEntry();
+                    normalVisited = roomsObj.ReadInt("normalEncountersVisited", 0);
+                    eliteVisited = roomsObj.ReadInt("eliteEncountersVisited", 0);
+                    bossVisited = roomsObj.ReadInt("bossEncountersVisited", 0);
+                }
+            }
+        }
+        catch { }
 
         string screenType = "NONE";
         object? screenState = null;
@@ -730,6 +784,9 @@ internal static class Program
             if (selCards.Count > 0)
             {
                 string prompt = "";
+                string promptKey = "";
+                int minSel = 1, maxSel = 1;
+                bool canSkipSel = false;
                 try
                 {
                     var prefsField = deckSelectScreen.Type?.GetFieldByName("_prefs");
@@ -738,11 +795,24 @@ internal static class Program
                         var prefsVal = deckSelectScreen.ReadValueTypeField("_prefs");
                         var promptObj = prefsVal.ReadObjectField("<Prompt>k__BackingField");
                         prompt = loc.FormatLocString(promptObj);
+                        string lt = promptObj.ReadStr("<LocTable>k__BackingField");
+                        string lk = promptObj.ReadStr("<LocEntryKey>k__BackingField");
+                        if (!string.IsNullOrEmpty(lk)) promptKey = string.IsNullOrEmpty(lt) ? lk : $"{lt}/{lk}";
+                        try { minSel = prefsVal.ReadField<int>("<MinSelect>k__BackingField"); } catch { }
+                        try { maxSel = prefsVal.ReadField<int>("<MaxSelect>k__BackingField"); } catch { }
+                        try { canSkipSel = prefsVal.ReadField<bool>("<Cancelable>k__BackingField"); } catch { }
                     }
                     else
                     {
                         var prefsObj = deckSelectScreen.ReadObj("_prefs");
-                        prompt = loc.FormatLocString(prefsObj.ReadObj("<Prompt>k__BackingField"));
+                        var promptObj = prefsObj.ReadObj("<Prompt>k__BackingField");
+                        prompt = loc.FormatLocString(promptObj);
+                        string lt = promptObj.ReadStr("<LocTable>k__BackingField");
+                        string lk = promptObj.ReadStr("<LocEntryKey>k__BackingField");
+                        if (!string.IsNullOrEmpty(lk)) promptKey = string.IsNullOrEmpty(lt) ? lk : $"{lt}/{lk}";
+                        minSel = prefsObj.ReadInt("<MinSelect>k__BackingField", 1);
+                        maxSel = prefsObj.ReadInt("<MaxSelect>k__BackingField", 1);
+                        canSkipSel = prefsObj.ReadBool("<Cancelable>k__BackingField", false);
                     }
                 }
                 catch { }
@@ -797,6 +867,10 @@ internal static class Program
                 {
                     ["mode"] = mode,
                     ["prompt"] = prompt,
+                    ["prompt_key"] = promptKey,
+                    ["min_select"] = minSel,
+                    ["max_select"] = maxSel,
+                    ["can_skip"] = canSkipSel,
                     ["enchantment_id"] = enchId,
                     ["enchantment_name"] = enchZh,
                     ["enchantment_amount"] = enchAmt,
@@ -889,6 +963,8 @@ internal static class Program
                         if (!cardObj.IsValid || cardObj.IsNull) continue;
                         var parsed = ParseCard(cardObj, loc);
                         parsed["price"] = ce.ReadInt("_cost", 75);
+                        parsed["on_sale"] = ce.ReadBool("<IsOnSale>k__BackingField", false);
+                        parsed["section"] = listField == "_colorlessCardEntries" ? "COLORLESS_CARD" : "CHARACTER_CARD";
                         shopCards.Add(parsed);
                     }
                 }
@@ -1029,26 +1105,67 @@ internal static class Program
             int pBlock = creature.ReadInt("_block", 0);
 
             int cardsPlayedThisTurn = 0;
+            int attacksPlayedThisTurn = 0;
+            int skillsPlayedThisTurn = 0;
+            int powersPlayedThisTurn = 0;
+            int cardsDrawnThisTurn = 0;
+            int energySpentThisTurn = 0;
+            int hpLossEventsCombat = 0;
             if (combatManager.IsValid && !combatManager.IsNull)
             {
                 var hist = combatManager.ReadObj("<History>k__BackingField");
                 foreach (var ent in hist.ReadObj("_entries").EnumerateList())
                 {
-                    if ((ent.Type?.Name ?? "").EndsWith("CardPlayStartedEntry", StringComparison.Ordinal))
+                    string et = ent.Type?.Name ?? "";
+                    int eRound = ent.ReadInt("<RoundNumber>k__BackingField", -1);
+                    if (et.EndsWith("CardPlayStartedEntry", StringComparison.Ordinal))
                     {
-                        if (ent.ReadInt("<RoundNumber>k__BackingField", -1) != roundNum) continue;
+                        if (eRound != roundNum) continue;
                         var actor = ent.ReadObj("<Actor>k__BackingField");
                         if (actor.IsValid && !actor.IsNull && creature.IsValid && actor.Address != creature.Address) continue;
                         var cp = ent.ReadObj("<CardPlay>k__BackingField");
                         if (cp.IsValid && !cp.IsNull && cp.ReadBool("<IsAutoPlay>k__BackingField")) continue;
                         cardsPlayedThisTurn++;
+                        var cardPlayed = cp.ReadObj("<Card>k__BackingField");
+                        int cTypeInt = cardPlayed.ReadInt("<Type>k__BackingField", 0);
+                        if (cTypeInt == 1) attacksPlayedThisTurn++;
+                        else if (cTypeInt == 2) skillsPlayedThisTurn++;
+                        else if (cTypeInt == 3) powersPlayedThisTurn++;
+                    }
+                    else if (et.EndsWith("CardDrawnEntry", StringComparison.Ordinal))
+                    {
+                        if (eRound != roundNum) continue;
+                        var actor = ent.ReadObj("<Actor>k__BackingField");
+                        if (actor.IsValid && !actor.IsNull && creature.IsValid && actor.Address != creature.Address) continue;
+                        cardsDrawnThisTurn++;
+                    }
+                    else if (et.EndsWith("EnergySpentEntry", StringComparison.Ordinal))
+                    {
+                        if (eRound != roundNum) continue;
+                        var actor = ent.ReadObj("<Actor>k__BackingField");
+                        if (actor.IsValid && !actor.IsNull && creature.IsValid && actor.Address != creature.Address) continue;
+                        energySpentThisTurn += ent.ReadInt("<Amount>k__BackingField", 0);
+                    }
+                    else if (et.EndsWith("DamageReceivedEntry", StringComparison.Ordinal))
+                    {
+                        var recv = ent.ReadObj("<Receiver>k__BackingField");
+                        if (recv.IsValid && !recv.IsNull && creature.IsValid && recv.Address == creature.Address)
+                        {
+                            var resObj = ent.ReadObj("<Result>k__BackingField");
+                            if (resObj.IsValid && !resObj.IsNull && resObj.ReadInt("<UnblockedDamage>k__BackingField", 0) > 0)
+                                hpLossEventsCombat++;
+                        }
                     }
                 }
             }
 
             int ostyHp = 0;
+            int ostyMaxHp = 0;
             foreach (var pet in pcs.ReadObj("_pets").EnumerateList())
+            {
                 ostyHp += pet.ReadInt("_currentHp", 0);
+                ostyMaxHp += pet.ReadInt("_maxHp", 0);
+            }
 
             var pPowers = new Dictionary<string, int>();
             foreach (var pw in creature.ReadObj("_powers").EnumerateList())
@@ -1056,8 +1173,61 @@ internal static class Program
                 string pid = pw.ReadModelEntry();
                 if (!string.IsNullOrEmpty(pid)) pPowers[pid] = pw.ReadInt("_amount", 0);
             }
+            int focusAmt = pPowers.TryGetValue("POWER.FOCUS", out int fv) ? fv : 0;
 
             var hand = pcs.ReadObj("<Hand>k__BackingField").ReadObj("_cards").EnumerateList().Select(c => ParseCard(c, loc)).ToList();
+            var drawPile = pcs.ReadObj("<DrawPile>k__BackingField").ReadObj("_cards").EnumerateList().Select(c => ParseCard(c, loc)).ToList();
+            var discardPile = pcs.ReadObj("<DiscardPile>k__BackingField").ReadObj("_cards").EnumerateList().Select(c => ParseCard(c, loc)).ToList();
+            var exhaustPile = pcs.ReadObj("<ExhaustPile>k__BackingField").ReadObj("_cards").EnumerateList().Select(c => ParseCard(c, loc)).ToList();
+
+            // Defect OrbQueue
+            var orbQueueObj = pcs.ReadObj("<OrbQueue>k__BackingField");
+            int orbCap = orbQueueObj.ReadInt("<Capacity>k__BackingField", 0);
+            var orbsList = new List<Dictionary<string, object?>>();
+            foreach (var orb in orbQueueObj.ReadObj("_orbs").EnumerateList())
+            {
+                string oid = orb.ReadModelEntry();
+                if (string.IsNullOrEmpty(oid)) continue;
+                int passive = 0, evoke = 0;
+                if (oid.Contains("LIGHTNING", StringComparison.OrdinalIgnoreCase))
+                {
+                    passive = Math.Max(0, 3 + focusAmt);
+                    evoke = Math.Max(0, 8 + focusAmt);
+                }
+                else if (oid.Contains("FROST", StringComparison.OrdinalIgnoreCase))
+                {
+                    passive = Math.Max(0, 2 + focusAmt);
+                    evoke = Math.Max(0, 5 + focusAmt);
+                }
+                else if (oid.Contains("DARK", StringComparison.OrdinalIgnoreCase))
+                {
+                    passive = Math.Max(0, 6 + focusAmt);
+                    evoke = passive;
+                    try { evoke = (int)orb.ReadField<decimal>("_evokeVal"); } catch { }
+                }
+                else if (oid.Contains("PLASMA", StringComparison.OrdinalIgnoreCase))
+                {
+                    passive = 1;
+                    evoke = 2;
+                }
+                else if (oid.Contains("GLASS", StringComparison.OrdinalIgnoreCase))
+                {
+                    passive = Math.Max(0, 4 + focusAmt);
+                    try { passive = Math.Max(0, (int)orb.ReadField<decimal>("_passiveVal") + focusAmt); } catch { }
+                    evoke = passive * 2;
+                }
+                orbsList.Add(new Dictionary<string, object?>
+                {
+                    ["id"] = oid,
+                    ["passive"] = passive,
+                    ["evoke"] = evoke
+                });
+            }
+
+            // Fool Arrows
+            var arrowsList = new List<int>();
+            foreach (var arrSlot in pcs.ReadObj("_arrows").EnumerateList())
+                arrowsList.Add(arrSlot.ReadInt("_status", 0));
 
             var enemies = new List<Dictionary<string, object?>>();
             foreach (var en in combatStateObj.ReadObj("_enemies").EnumerateList())
@@ -1078,6 +1248,7 @@ internal static class Program
                 int moveDmg = 0;
                 int moveHits = 1;
                 var intentTags = new List<string>();
+                var intentStructs = new List<Dictionary<string, object?>>();
                 var nextMove = mon.ReadObj("<NextMove>k__BackingField");
                 if (nextMove.IsValid && !nextMove.IsNull)
                 {
@@ -1092,7 +1263,7 @@ internal static class Program
                         if (itName.Contains("AttackIntent", StringComparison.Ordinal) || itName.Contains("DeathBlowIntent", StringComparison.Ordinal))
                         {
                             if (!intentTags.Contains("ATTACK")) intentTags.Add("ATTACK");
-                            int rep = it.ReadInt("_repeat", 1);
+                            int rep = Math.Max(1, it.ReadInt("_repeat", 1));
                             if (rep > 1) moveHits = Math.Max(moveHits, rep);
 
                             int foundDmg = 0;
@@ -1126,16 +1297,64 @@ internal static class Program
                                     foundDmg = Math.Max(foundDmg, (int)dVal);
                             }
                             moveDmg = Math.Max(moveDmg, foundDmg);
+                            string atkType = itName.Contains("DeathBlow", StringComparison.Ordinal)
+                                ? "DeathBlow"
+                                : (rep > 1 ? "MultiAttack" : "SingleAttack");
+                            intentStructs.Add(new Dictionary<string, object?>
+                            {
+                                ["type"] = atkType,
+                                ["damage"] = foundDmg,
+                                ["hits"] = rep,
+                                ["card_count"] = 0
+                            });
                         }
-                        else if (itName.Contains("BuffIntent", StringComparison.Ordinal)) intentTags.Add("BUFF");
-                        else if (itName.Contains("CardDebuffIntent", StringComparison.Ordinal) || itName.Contains("StatusIntent", StringComparison.Ordinal)) intentTags.Add("STATUS");
-                        else if (itName.Contains("DebuffIntent", StringComparison.Ordinal)) intentTags.Add("DEBUFF");
-                        else if (itName.Contains("DefendIntent", StringComparison.Ordinal)) intentTags.Add("DEFEND");
-                        else if (itName.Contains("HealIntent", StringComparison.Ordinal)) intentTags.Add("HEAL");
-                        else if (itName.Contains("SummonIntent", StringComparison.Ordinal)) intentTags.Add("SUMMON");
-                        else if (itName.Contains("SleepIntent", StringComparison.Ordinal)) intentTags.Add("SLEEP");
-                        else if (itName.Contains("StunIntent", StringComparison.Ordinal)) intentTags.Add("STUN");
-                        else if (itName.Contains("EscapeIntent", StringComparison.Ordinal)) intentTags.Add("ESCAPE");
+                        else if (itName.Contains("BuffIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("BUFF");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Buff", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("CardDebuffIntent", StringComparison.Ordinal) || itName.Contains("StatusIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("STATUS");
+                            int cc = Math.Max(1, it.ReadInt("<CardCount>k__BackingField", it.ReadInt("_cardCount", 1)));
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Status", ["damage"] = 0, ["hits"] = 0, ["card_count"] = cc });
+                        }
+                        else if (itName.Contains("DebuffIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("DEBUFF");
+                            string dt = itName.Contains("Strong", StringComparison.Ordinal) ? "DebuffStrong" : "Debuff";
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = dt, ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("DefendIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("DEFEND");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Defend", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("HealIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("HEAL");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Heal", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("SummonIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("SUMMON");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Summon", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("SleepIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("SLEEP");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Sleep", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("StunIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("STUN");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Stun", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
+                        else if (itName.Contains("EscapeIntent", StringComparison.Ordinal))
+                        {
+                            intentTags.Add("ESCAPE");
+                            intentStructs.Add(new Dictionary<string, object?> { ["type"] = "Escape", ["damage"] = 0, ["hits"] = 0, ["card_count"] = 0 });
+                        }
                     }
                 }
                 string intentStr = intentTags.Count > 0 ? string.Join("+", intentTags.Distinct()) : "UNKNOWN";
@@ -1149,6 +1368,7 @@ internal static class Program
                     ["max_hp"] = eMax,
                     ["block"] = eBlk,
                     ["intent"] = intentStr,
+                    ["intents"] = intentStructs,
                     ["move_base_damage"] = moveDmg,
                     ["move_hits"] = moveHits,
                     ["is_gone"] = eHp <= 0,
@@ -1162,22 +1382,37 @@ internal static class Program
                 combatData = new Dictionary<string, object?>
                 {
                     ["turn"] = turn,
+                    ["round_number"] = roundNum,
                     ["player"] = new Dictionary<string, object?>
                     {
                         ["energy"] = energy,
                         ["max_energy"] = maxEnergy,
                         ["stars"] = stars,
                         ["osty_hp"] = ostyHp,
+                        ["osty_max_hp"] = ostyMaxHp,
+                        ["orb_capacity"] = orbCap,
+                        ["orbs"] = orbsList,
+                        ["arrows"] = arrowsList,
                         ["block"] = pBlock,
                         ["cards_played_this_turn"] = cardsPlayedThisTurn,
+                        ["attacks_played_this_turn"] = attacksPlayedThisTurn,
+                        ["skills_played_this_turn"] = skillsPlayedThisTurn,
+                        ["powers_played_this_turn"] = powersPlayedThisTurn,
+                        ["cards_drawn_this_turn"] = cardsDrawnThisTurn,
+                        ["energy_spent_this_turn"] = energySpentThisTurn,
+                        ["hp_loss_events_combat"] = hpLossEventsCombat,
                         ["powers"] = pPowers
                     },
                     ["hand"] = hand,
+                    ["draw_pile"] = drawPile,
+                    ["discard_pile"] = discardPile,
+                    ["exhaust_pile"] = exhaustPile,
                     ["monsters"] = enemies
                 };
             }
         }
 
+        var visitedNodesList = new List<Dictionary<string, int>>();
         // Read live ActMap DAG and visited coordinates directly from RunState (works in Solo + Co-op Host/Client!)
         var mapNodesList = new List<Dictionary<string, object?>>();
         Dictionary<string, int>? currentNodeDict = null;
@@ -1260,6 +1495,20 @@ internal static class Program
                     if (items.IsValid && !items.IsNull && items.IsArray && size > 0)
                     {
                         var arr = items.AsArray();
+                        int limVis = Math.Min(size, arr.Length);
+                        for (int vi = 0; vi < limVis; vi++)
+                        {
+                            try
+                            {
+                                var vc = arr.GetStructValue(vi);
+                                visitedNodesList.Add(new Dictionary<string, int>
+                                {
+                                    ["x"] = vc.ReadField<int>("col"),
+                                    ["y"] = vc.ReadField<int>("row")
+                                });
+                            }
+                            catch { }
+                        }
                         int lastIdx = Math.Min(size - 1, arr.Length - 1);
                         var lastCoord = arr.GetStructValue(lastIdx);
                         int curX = lastCoord.ReadField<int>("col");
@@ -1300,18 +1549,28 @@ internal static class Program
             {
                 ["class"] = charId,
                 ["ascension_level"] = asc,
+                ["game_mode"] = gameModeInt,
                 ["act"] = actIdx + 1,
+                ["act_id"] = actId,
+                ["boss_encounter"] = bossEncounter,
+                ["second_boss_encounter"] = secondBossEncounter,
+                ["ancient_event"] = ancientEvent,
+                ["normal_visited"] = normalVisited,
+                ["elite_visited"] = eliteVisited,
+                ["boss_visited"] = bossVisited,
                 ["floor"] = actFloor,
                 ["current_hp"] = curHp,
                 ["max_hp"] = maxHp,
                 ["gold"] = gold,
                 ["max_energy"] = maxEnergy,
+                ["max_potion_slots"] = maxPotionSlots,
                 ["screen_type"] = screenType,
                 ["room_type"] = roomTypeName,
                 ["deck"] = deck,
                 ["relics"] = relics,
                 ["potions"] = potions,
                 ["map"] = mapNodesList,
+                ["visited_nodes"] = visitedNodesList,
                 ["current_node"] = currentNodeDict,
                 ["next_nodes"] = nextNodesList,
                 ["combat_state"] = combatData,

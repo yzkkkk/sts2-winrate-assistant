@@ -11,10 +11,11 @@ from sts_assistant.bridge.comm_server import DEFAULT_PORT, StateReceiverServer
 from sts_assistant.bridge.mem_watcher import MemoryWatcher
 from sts_assistant.bridge.sts2_poller import STS2_MCP_BASE, STS2MCPPoller
 from sts_assistant.data.zh_cn import CHARACTER_ZH
-from sts_assistant.engine import analyze_state
+from sts_assistant.engine import analyze_state, analyze_state_with_ai
 from sts_assistant.engine.archetype import build_deck_plan
 from sts_assistant.engine.winrate import analyze_deck
 from sts_assistant.models import AnalysisResult, GameState, RecommendationOption, ScreenType
+from sts_assistant.spirenet_bridge import get_default_neural_client
 from sts_assistant.ui.win32_overlay import (
     VK_F8,
     VK_F9,
@@ -134,6 +135,11 @@ class OverlayApp:
         self.state_queue: queue.Queue[tuple[GameState | None, str]] = queue.Queue()
         self.status_queue: queue.Queue[str] = queue.Queue()
         self.has_mod_live = False
+        self.use_neural = True
+        self._neural_was_ready = False
+        self.neural_client = get_default_neural_client()
+        if self.neural_client.available:
+            self.neural_client.start_background()
         self._seg_buttons: dict[str, tk.Label] = {}
         self._btn_styles: dict[tk.Label, tuple[str, str]] = {}
 
@@ -313,13 +319,14 @@ class OverlayApp:
         )
         self.base_wr_lbl.pack(anchor="e")
 
-        tk.Label(
+        self.base_wr_caption_lbl = tk.Label(
             hero_right,
             text="基准胜率",
             font=(FONT_UI, 8),
             fg=STS_TEXT_TER,
             bg=STS_SURFACE,
-        ).pack(anchor="e")
+        )
+        self.base_wr_caption_lbl.pack(anchor="e")
 
         self.options_frame = tk.Frame(self.body, bg=STS_BG)
         self.options_frame.pack(fill="both", expand=True)
@@ -357,6 +364,15 @@ class OverlayApp:
 
         help_btn = self._make_pill_btn(footer_row, "说明", self.show_setup_guide, fg=STS_TEXT_SEC, bg=STS_SURFACE)
         help_btn.pack(side="right")
+
+        self.ai_btn = self._make_pill_btn(
+            footer_row,
+            "AI开" if self.neural_client.available else "规则",
+            self.toggle_neural_mode,
+            fg=STS_GOLD if self.neural_client.available else STS_TEXT_SEC,
+            bg=STS_SURFACE,
+        )
+        self.ai_btn.pack(side="right", padx=(0, 4))
 
     def _refresh_segmented_control(self, active_key: str) -> None:
         for k, lbl in self._seg_buttons.items():
@@ -406,6 +422,18 @@ class OverlayApp:
         else:
             self._btn_styles[self.pin_btn] = (STS_SURFACE, STS_TEXT_SEC)
             self.pin_btn.configure(text="穿透 F8", fg=STS_TEXT_SEC, bg=STS_SURFACE)
+
+    def toggle_neural_mode(self) -> None:
+        self.use_neural = not self.use_neural
+        if self.use_neural and self.neural_client.available:
+            self._btn_styles[self.ai_btn] = (STS_SURFACE, STS_GOLD)
+            self.ai_btn.configure(text="AI开", fg=STS_GOLD, bg=STS_SURFACE)
+            self.neural_client.start_background()
+        else:
+            self._btn_styles[self.ai_btn] = (STS_SURFACE, STS_TEXT_SEC)
+            self.ai_btn.configure(text="规则", fg=STS_TEXT_SEC, bg=STS_SURFACE)
+        if self.live_state is not None:
+            self.render_state(self.live_state)
 
     def toggle_collapse(self) -> None:
         self.collapsed = not self.collapsed
@@ -477,9 +505,19 @@ class OverlayApp:
                 self._resize_to_fit()
                 return
 
-        result: AnalysisResult = analyze_state(effective_state)
+        result: AnalysisResult = (
+            analyze_state_with_ai(effective_state, self.neural_client)
+            if (self.use_neural and self.neural_client.available)
+            else analyze_state(effective_state)
+        )
         char_zh = CHARACTER_ZH.get(effective_state.character, effective_state.character)
-        self._update_status_badge(f"● {self.source_label}", STS_GREEN)
+        if result.engine_tag:
+            self._update_status_badge(f"● {result.engine_tag}", STS_GOLD)
+            self.base_wr_caption_lbl.configure(text="SpireNet 胜率")
+            self._neural_was_ready = True
+        else:
+            self._update_status_badge(f"● {self.source_label}", STS_GREEN)
+            self.base_wr_caption_lbl.configure(text="基准胜率")
         self.base_wr_lbl.configure(text=f"{result.baseline_winrate_pct:.1f}%")
         self.screen_lbl.configure(text=f"{result.screen_title_zh} · {char_zh} A{effective_state.ascension_level}")
         self.summary_lbl.configure(text=result.summary)
@@ -503,14 +541,14 @@ class OverlayApp:
 
     def _tag_palette(self, tag: str, is_top: bool) -> tuple[str, str]:
         """Return (badge_bg, badge_fg) matching STS2's restrained gold/teal/crimson aesthetic."""
-        if is_top or tag in ("最优", "斩杀", "毒杀", "灾厄斩杀", "首选", "最值得买", "推荐", "最优路线"):
+        if is_top or tag in ("AI首选", "最优", "斩杀", "毒杀", "灾厄斩杀", "首选", "最值得买", "推荐", "最优路线"):
             return ("#332c1d", STS_GOLD)
-        if tag in ("风险", "偏亏", "偏弱", "慎选", "尽量避开"):
+        if tag in ("风险", "偏亏", "偏弱", "慎选", "尽量避开", "禁选"):
             return ("#342024", STS_RED)
         return ("#213340", STS_TEXT_SEC)
 
     def _render_option_card(self, opt: RecommendationOption) -> None:
-        is_top = opt.rank == 1 and (opt.delta_pct > 0 or opt.tag in ("斩杀", "毒杀", "灾厄斩杀", "最优", "首选", "推荐"))
+        is_top = opt.rank == 1 and (opt.delta_pct > 0 or opt.tag in ("AI首选", "斩杀", "毒杀", "灾厄斩杀", "最优", "首选", "推荐"))
         card_bg = STS_TOP_CARD if is_top else STS_SURFACE
         border_col = STS_TOP_BORDER if is_top else STS_BORDER
 
@@ -631,14 +669,21 @@ class OverlayApp:
             font=self._font_body,
         )
 
-        # Right-aligned win-rate delta & total
-        delta_sign = "+" if opt.delta_pct > 0 else ""
-        delta_col = STS_GREEN if opt.delta_pct > 0 else (STS_RED if opt.delta_pct < 0 else STS_GOLD_SOFT)
+        # Right-aligned win-rate delta or SpireNet neural policy confidence
         cy = card_h / 2
+        if opt.metric_top:
+            top_txt = opt.metric_top
+            bot_txt = opt.metric_bottom or f"总 {opt.winrate_pct:.1f}%"
+            delta_col = STS_GOLD if is_top else (STS_GREEN if opt.rank == 2 and opt.delta_pct > -1.0 else STS_TEXT_SEC)
+        else:
+            delta_sign = "+" if opt.delta_pct > 0 else ""
+            top_txt = f"{delta_sign}{opt.delta_pct:.1f}%"
+            bot_txt = f"总 {opt.winrate_pct:.1f}%"
+            delta_col = STS_GREEN if opt.delta_pct > 0 else (STS_RED if opt.delta_pct < 0 else STS_GOLD_SOFT)
         cv.create_text(
             card_w - 12,
             cy - 10,
-            text=f"{delta_sign}{opt.delta_pct:.1f}%",
+            text=top_txt,
             anchor="e",
             fill=delta_col,
             font=(FONT_UI, 13, "bold"),
@@ -646,7 +691,7 @@ class OverlayApp:
         cv.create_text(
             card_w - 12,
             cy + 12,
-            text=f"总 {opt.winrate_pct:.1f}%",
+            text=bot_txt,
             anchor="e",
             fill=STS_TEXT_TER,
             font=self._font_body,
@@ -686,6 +731,16 @@ class OverlayApp:
             self.source_label = latest_status
             self._update_status_badge(f"● {latest_status}", STS_CYAN)
 
+        # Once SpireNet sidecar finishes warming up, refresh current live screen automatically
+        if (
+            self.use_neural
+            and self.neural_client.available
+            and not self._neural_was_ready
+            and self.live_state is not None
+            and self.neural_client._probe_port()
+        ):
+            self.render_state(self.live_state)
+
         if not self.user_positioned:
             rect = find_sts_window_rect()
             if rect is not None:
@@ -700,6 +755,7 @@ class OverlayApp:
         self.root.after(150, self._tick)
 
     def close(self) -> None:
+        self.neural_client.stop()
         self.mem_watcher.stop()
         self.poller.stop()
         self.server.stop()

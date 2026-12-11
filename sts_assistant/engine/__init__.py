@@ -39,3 +39,15 @@ def analyze_state(state: GameState) -> AnalysisResult:
         summary=f"第{state.act}幕第{state.floor}层 | [{arch}] {advice}",
         options=[],
     )
+
+
+def analyze_state_with_ai(state: GameState, neural_client=None) -> AnalysisResult:
+    """Prefer zero-mod SpireNet neural inference when available; fall back cleanly to rule engine."""
+    if neural_client is not None:
+        try:
+            ai_res = neural_client.infer_state(state)
+            if ai_res is not None and ai_res.options:
+                return ai_res
+        except Exception:
+            pass
+    return analyze_state(state)

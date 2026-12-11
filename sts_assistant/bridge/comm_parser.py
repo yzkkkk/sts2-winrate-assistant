@@ -382,7 +382,10 @@ def parse_comm_payload(payload: dict[str, Any]) -> GameState | None:
         ascension_level=int(gs.get("ascension_level", gs.get("ascension", 0)) or 0),
         act=int(gs.get("act", 1) or 1),
         floor=int(gs.get("floor", 1) or 1),
-        act_boss=normalize_model_id(str(gs.get("act_boss", gs.get("boss", ""))), "ENCOUNTER.").removesuffix(" Boss"),
+        act_boss=normalize_model_id(
+            str(gs.get("act_boss", gs.get("boss", gs.get("boss_encounter", "")))),
+            "ENCOUNTER.",
+        ).removesuffix(" Boss"),
         current_hp=int(gs.get("current_hp", player_meta.get("current_hp", 80)) or 0),
         max_hp=int(gs.get("max_hp", player_meta.get("max_hp", 80)) or 1),
         gold=int(gs.get("gold", player_meta.get("gold", 99)) or 0),
@@ -405,4 +408,5 @@ def parse_comm_payload(payload: dict[str, Any]) -> GameState | None:
             "emerald": bool(keys_raw.get("emerald", False)),
             "sapphire": bool(keys_raw.get("sapphire", False)),
         },
+        raw_extra=gs,
     )

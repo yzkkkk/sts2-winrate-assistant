@@ -1692,6 +1692,121 @@ class TestSTS2BridgeAndPoller(unittest.TestCase):
         self.assertEqual(len(res_sel.options), 4)
         self.assertIn("候选 6 张牌", res_sel.summary)
 
+    def test_analyze_state_with_ai_uses_neural_and_falls_back(self) -> None:
+        """analyze_state_with_ai prefers neural client result and falls back cleanly on None or error."""
+        from sts_assistant.engine import analyze_state_with_ai
+        from sts_assistant.models import AnalysisResult, RecommendationOption
+
+        state = GameState(
+            character="IRONCLAD",
+            ascension_level=10,
+            act=1,
+            floor=3,
+            current_hp=65,
+            max_hp=80,
+            screen_type=ScreenType.REST,
+            rest_options=["REST", "SMITH"],
+            deck=[Card("Bash", "痛击", cost=2, card_type="ATTACK")],
+        )
+
+        class _HitClient:
+            def infer_state(self, s: GameState) -> AnalysisResult:
+                return AnalysisResult(
+                    screen_type=s.screen_type,
+                    screen_title_zh="营火决策",
+                    baseline_winrate_pct=64.2,
+                    summary="第1幕 3层",
+                    options=[
+                        RecommendationOption(
+                            rank=1,
+                            title="篝火：升级卡牌",
+                            subtitle="SpireNet",
+                            winrate_pct=64.2,
+                            delta_pct=91.5,
+                            reason="SpireNet 首推",
+                            tag="AI首选",
+                            metric_top="91.5%",
+                            metric_bottom="最佳",
+                        )
+                    ],
+                    engine_tag="SpireNet AI · 35ms",
+                )
+
+        class _NoneClient:
+            def infer_state(self, s: GameState) -> None:
+                return None
+
+        class _BrokenClient:
+            def infer_state(self, s: GameState) -> None:
+                raise RuntimeError("sidecar disconnected")
+
+        hit = analyze_state_with_ai(state, _HitClient())
+        self.assertTrue(hit.engine_tag.startswith("SpireNet AI"))
+        self.assertEqual(hit.baseline_winrate_pct, 64.2)
+
+        fb1 = analyze_state_with_ai(state, _NoneClient())
+        self.assertEqual(fb1.engine_tag, "")
+        self.assertEqual(fb1.screen_type, ScreenType.REST)
+
+        fb2 = analyze_state_with_ai(state, _BrokenClient())
+        self.assertEqual(fb2.engine_tag, "")
+        self.assertEqual(fb2.screen_type, ScreenType.REST)
+
+    def test_spirenet_frame_builder_binary_protocol(self) -> None:
+        """SpireNetFrameBuilder emits valid 32-table Calc6 frames across all supported screens."""
+        import struct
+        from sts_assistant.spirenet_bridge.frame_builder import (
+            FRAME_MAGIC,
+            HEADER_LEN,
+            SCHEMA_VERSION,
+            SpireNetFrameBuilder,
+            SpireNetVocab,
+            find_spirenet_runtime_dir,
+        )
+
+        rt = find_spirenet_runtime_dir()
+        if rt is None:
+            self.skipTest("SpireNetRuntime vocab not installed on this machine")
+        vocab = SpireNetVocab(rt / "spire-advisor" / "vocab")
+        builder = SpireNetFrameBuilder(vocab)
+
+        raw_combat = {
+            "in_game": True,
+            "game_state": {
+                "class": "IRONCLAD",
+                "ascension_level": 10,
+                "act": 1,
+                "floor": 4,
+                "current_hp": 62,
+                "max_hp": 80,
+                "gold": 110,
+                "screen_type": "COMBAT",
+                "deck": [{"id": "BASH", "cost": 2, "upgrades": 1}, {"id": "STRIKE_IRONCLAD", "cost": 1}],
+                "combat_state": {
+                    "turn": 1,
+                    "player": {"current_hp": 62, "max_hp": 80, "block": 0, "energy": 3, "max_energy": 3},
+                    "hand": [
+                        {"id": "BASH", "name": "痛击", "cost": 2, "upgrades": 1, "is_playable": True, "has_target": True, "type": "ATTACK", "target_type": "AnyEnemy"},
+                        {"id": "DEFEND_IRONCLAD", "name": "防御", "cost": 1, "is_playable": True, "type": "SKILL", "target_type": "Self"},
+                    ],
+                    "monsters": [{"id": "JAW_WORM", "name": "大颚虫", "current_hp": 42, "max_hp": 42, "intent": "ATTACK", "move_adjusted_damage": 11, "move_hits": 1}],
+                },
+            },
+        }
+        gs = parse_comm_payload(raw_combat)
+        assert gs is not None
+        built = builder.build(gs)
+        self.assertIsNotNone(built)
+        assert built is not None
+        frame_bytes, metas, _kind = built
+        hdr = struct.unpack_from(f"<{HEADER_LEN}i", frame_bytes, 0)
+        self.assertEqual(hdr[0], FRAME_MAGIC)
+        self.assertEqual(hdr[1], SCHEMA_VERSION)
+        self.assertEqual(hdr[7], len(frame_bytes))
+        self.assertEqual(hdr[8], 32)
+        self.assertEqual(hdr[12], len(metas))
+        self.assertGreaterEqual(len(metas), 3)  # Bash+, Defend, End Turn
+
 
 if __name__ == "__main__":
     unittest.main()
